@@ -5,6 +5,7 @@
 
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from lightkube import ApiError
 from lightkube.types import PatchType
@@ -33,6 +34,15 @@ def _api_error(code: int) -> ApiError:
     return ApiError(status={"code": code, "message": str(code), "status": "Failure"})
 
 
+def _not_served() -> httpx.HTTPStatusError:
+    """The error lightkube raises for a kind the cluster does not serve (plain-text 404)."""
+    request = httpx.Request(
+        "GET", "https://k8s.example/apis/gateway.networking.k8s.io/v1/tcproutes"
+    )
+    response = httpx.Response(404, text="404 page not found", request=request)
+    return httpx.HTTPStatusError("404 Not Found", request=request, response=response)
+
+
 def _named(name: str) -> MagicMock:
     resource = MagicMock()
     resource.metadata.name = name
@@ -50,7 +60,7 @@ def _client(
     def _list(resource_class, **_kwargs):
         resource = resource_class._api_info.resource
         if served.get(resource.kind) != resource.version:
-            raise _api_error(404)
+            raise _not_served()
         return [_named(name) for name in existing.get(resource.kind, [])]
 
     client.list.side_effect = _list

@@ -6,6 +6,7 @@
 import logging
 import typing
 
+import httpx
 from lightkube import ApiError, Client
 from lightkube.core.client import LabelSelector
 from lightkube.generic_resource import GenericNamespacedResource, create_namespaced_resource
@@ -27,6 +28,13 @@ _KINDS = (("TCPRoute", "tcproutes", False), ("UDPRoute", "udproutes", True))
 
 class L4RouteCRDMissingError(Exception):
     """Exception raised when TCPRoute/UDPRoute are needed but the cluster does not serve them."""
+
+
+def _status_code(exc: httpx.HTTPStatusError) -> int | None:
+    """Return the HTTP status code of a Kubernetes API error."""
+    if isinstance(exc, ApiError):
+        return exc.status.code
+    return exc.response.status_code
 
 
 def l4_route_resource_name(app_name: str, route: L4Route) -> str:
@@ -143,8 +151,10 @@ class L4RouteManager:
                         resource_class, namespace=self._namespace, labels=self._labels
                     )
                 )
-            except ApiError as exc:
-                if exc.status.code == 404:
+            except httpx.HTTPStatusError as exc:
+                # A kind the cluster does not serve answers 404 with a plain-text body, which
+                # lightkube surfaces as the raw httpx error rather than an ApiError.
+                if _status_code(exc) == 404:
                     continue
                 raise
             self._apply(resource_class, version, kind, specs)

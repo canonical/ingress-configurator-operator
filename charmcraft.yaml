@@ -135,6 +135,18 @@ config:
     health-check-port:
       type: int
       description: The port to use for http-check.
+    l4-routes:
+      type: string
+      description: |
+        (gateway-route) JSON list of TCP, TLS and UDP routes to expose through dedicated
+        listeners of the Gateway, e.g.
+        '[{"name": "mqtts", "protocol": "tls-terminate", "port": 8883, "hostname": "mqtt.example.com", "service": "emqx", "service_port": 1883}]'.
+        Each entry needs `name` (DNS label), `protocol` (tcp, tls-terminate or udp), `port`
+        (listener port, 80 and 443 are reserved for HTTP(S) except for udp), `service` and
+        `service_port` (Service in the charm's model to forward to) and, for tls-terminate,
+        `hostname` (the Gateway serves a certificate for it). Works with or without an
+        ingress relation. A route is applied once the gateway-route provider accepted its
+        listener.
     paths:
       type: string
       description: Comma-separated list of URL paths to route to the service.

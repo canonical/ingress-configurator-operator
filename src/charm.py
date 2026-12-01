@@ -24,6 +24,7 @@ from charms.gateway_api_integrator.v1.gateway_route import (
 )
 from charms.gateway_api_integrator.v1.gateway_route import (
     GatewayRouteInvalidRelationDataError,
+    GatewayRouteProviderAppData,
     GatewayRouteRequirer,
     HttpsMode,
 )
@@ -54,6 +55,7 @@ from kubernetes import (
     ensure_nodeport_service,
     get_kubernetes_data,
 )
+from l4_route import L4RouteCRDMissingError, L4RouteManager
 from state.cache_config import CacheConfigState
 from state.gateway_route import (
     GatewayRouteState,
@@ -67,6 +69,7 @@ from state.haproxy_route_tcp import (
     HaproxyRouteTcpState,
     InvalidHaproxyRouteTcpStateError,
 )
+from state.l4_routes import InvalidL4RoutesError, L4Route, parse_l4_routes
 
 logger = logging.getLogger(__name__)
 
@@ -372,8 +375,13 @@ class IngressConfiguratorCharm(ops.CharmBase):
         - Guard: integrator config set → blocked (not supported for gateway-route).
         - Guard: ingress relation present but requirer not ready → clean up stale headless
             backends and HTTPRoutes, then wait for data.
-        - Adapter: ingress data available on Kubernetes substrate.
-        - Blocked: no ingress relation present; cleans up stale resources before blocking.
+        - Guard: invalid l4-routes → blocked.
+        - Adapter: ingress data available on Kubernetes substrate. HTTPRoutes are created and
+            the l4-routes, if any, are applied too.
+        - L4 only: no ingress relation but l4-routes set. Only the TCPRoutes and UDPRoutes are
+            created.
+        - Blocked: neither an ingress relation nor l4-routes; cleans up stale resources before
+            blocking.
         """
         self.unit.status = ops.MaintenanceStatus("Configuring gateway route")
         if not self.is_kubernetes():
@@ -397,6 +405,13 @@ class IngressConfiguratorCharm(ops.CharmBase):
             )
             return
 
+        try:
+            l4_routes = parse_l4_routes(self.config.get("l4-routes"))
+        except InvalidL4RoutesError as exc:
+            logger.error("Invalid l4-routes config: %s", exc)
+            self.unit.status = ops.BlockedStatus(exc.juju_status_msg)
+            return
+
         if ingress_relation and not self._ingress.is_ready():
             logger.info("Ingress relation exists but is not ready. Waiting for ingress data.")
             self.unit.status = ops.WaitingStatus("Waiting for ingress relation data.")
@@ -415,27 +430,123 @@ class IngressConfiguratorCharm(ops.CharmBase):
 
         if ingress_relation:
             self._reconcile_gateway_route_adapter(
-                self._ingress.get_data(ingress_relation), ingress_relation
+                self._ingress.get_data(ingress_relation), ingress_relation, l4_routes
             )
             return
 
         try:
             delete_backend_services_owned_by(self.lightkube_client, self.model.name, self.app.name)
             http_route_manager.delete_stale()
+            if not l4_routes:
+                self._l4_route_manager.cleanup()
         except InvalidKubernetesPermissionError as exc:
             logger.exception("Kubernetes API permission error: %s", exc)
             self.unit.status = ops.BlockedStatus(
                 "Kubernetes API permission error. This charm needs --trust to run on k8s substrates."
             )
             return
+
+        if l4_routes:
+            self._reconcile_gateway_route_l4_only(l4_routes)
+            return
         self.unit.status = ops.BlockedStatus("Ingress relation required.")
+
+    @cached_property
+    def _l4_route_manager(self) -> L4RouteManager:
+        """The manager of the TCPRoute and UDPRoute resources of this application."""
+        return L4RouteManager(self.lightkube_client, self.model.name, self.app.name)
+
+    def _reconcile_gateway_route_l4_only(self, l4_routes: tuple[L4Route, ...]) -> None:
+        """Reconcile gateway-route without an ingress relation: only the l4-routes are exposed.
+
+        Args:
+            l4_routes: The validated routes of the l4-routes option.
+        """
+        provider_data = self._exchange_gateway_route_data(None, [], l4_routes)
+        if provider_data is None:
+            return
+        self.unit.status = self._apply_l4_routes(l4_routes, provider_data)
+
+    def _apply_l4_routes(
+        self, l4_routes: tuple[L4Route, ...], provider_data: GatewayRouteProviderAppData
+    ) -> ops.StatusBase:
+        """Create the routes whose listener the provider accepted and delete the others.
+
+        Args:
+            l4_routes: The validated routes of the l4-routes option.
+            provider_data: The gateway-route provider data.
+
+        Returns:
+            The status that reflects the outcome.
+        """
+        accepted = set(provider_data.l4_listeners)
+        pending = [
+            route.listener_name for route in l4_routes if route.listener_name not in accepted
+        ]
+        try:
+            self._l4_route_manager.reconcile(
+                [route for route in l4_routes if route.listener_name in accepted],
+                provider_data.gateway_name,
+                provider_data.gateway_model,
+            )
+        except InvalidKubernetesPermissionError as exc:
+            logger.exception("Kubernetes API permission error: %s", exc)
+            return ops.BlockedStatus(
+                "Kubernetes API permission error. This charm needs --trust to run on k8s substrates."
+            )
+        except L4RouteCRDMissingError as exc:
+            logger.error("%s", exc)
+            return ops.BlockedStatus("TCPRoute/UDPRoute not served by the cluster; see debug-log")
+        if pending:
+            return ops.WaitingStatus(f"Waiting for the gateway to accept: {', '.join(pending)}")
+        return ops.ActiveStatus("Ready")
+
+    def _exchange_gateway_route_data(
+        self,
+        hostname: str | None,
+        additional_hostnames: list[str],
+        l4_routes: tuple[L4Route, ...],
+    ) -> GatewayRouteProviderAppData | None:
+        """Publish the requirer data and read the provider data.
+
+        Sets the unit status when the provider data is not usable.
+
+        Args:
+            hostname: The primary hostname, None when only L4 listeners are requested.
+            additional_hostnames: Additional hostnames.
+            l4_routes: The validated routes of the l4-routes option.
+
+        Returns:
+            The provider data or None when it is not available.
+        """
+        try:
+            self._gateway_route.publish_requirer_data(
+                hostname=hostname,
+                additional_hostnames=additional_hostnames,
+                l4_listeners=[route.listener for route in l4_routes],
+            )
+        except GatewayRouteInvalidRelationDataError as exc:
+            logger.exception("Invalid gateway-route relation data: %s", exc)
+            self.unit.status = ops.BlockedStatus("Invalid gateway-route relation data")
+            return None
+
+        try:
+            provider_data = self._gateway_route.get_provider_data()
+        except GatewayRouteInvalidRelationDataError:
+            logger.exception("Invalid gateway-route provider data.")
+            self.unit.status = ops.WaitingStatus("Invalid gateway-route provider data")
+            return None
+        if provider_data is None:
+            self.unit.status = ops.WaitingStatus("Waiting for gateway-route provider data.")
+        return provider_data
 
     def _reconcile_gateway_route_adapter(
         self,
         ingress_data: IngressRequirerData,
         ingress_relation: ops.Relation,
+        l4_routes: tuple[L4Route, ...],
     ) -> None:
-        """Reconcile gateway-route in adapter mode: create HTTPRoute resources."""
+        """Reconcile gateway-route in adapter mode: create HTTPRoute and l4-routes resources."""
         self.unit.status = ops.MaintenanceStatus("Configuring gateway route")
 
         try:
@@ -480,21 +591,10 @@ class IngressConfiguratorCharm(ops.CharmBase):
                 )
                 return
 
-        try:
-            self._gateway_route.publish_requirer_data(
-                hostname=state.hostname,
-                additional_hostnames=list(state.additional_hostnames),
-            )
-        except GatewayRouteInvalidRelationDataError as exc:
-            logger.exception("Invalid gateway-route relation data: %s", exc)
-            self.unit.status = ops.BlockedStatus("Invalid gateway-route relation data")
-            return
-
-        try:
-            provider_data = self._gateway_route.get_provider_data()
-        except GatewayRouteInvalidRelationDataError:
-            logger.exception("Invalid gateway-route provider data.")
-            self.unit.status = ops.WaitingStatus("Invalid gateway-route provider data")
+        provider_data = self._exchange_gateway_route_data(
+            state.hostname, list(state.additional_hostnames), l4_routes
+        )
+        if provider_data is None:
             return
 
         route_manager = HTTPRouteManager(
@@ -536,7 +636,7 @@ class IngressConfiguratorCharm(ops.CharmBase):
             endpoint = f"{scheme}://{host}/{path}" if path else f"{scheme}://{host}"
             self._ingress.publish_url(ingress_relation, url=endpoint)
 
-        self.unit.status = ops.ActiveStatus("Ready")
+        self.unit.status = self._apply_l4_routes(l4_routes, provider_data)
 
     def _reconcile_haproxy_route_tcp(self) -> None:
         """Reconcile haproxy-route-tcp requirer data."""

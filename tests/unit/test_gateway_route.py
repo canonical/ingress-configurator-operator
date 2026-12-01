@@ -912,3 +912,174 @@ def test_gateway_route_requirer_strip_prefix_not_applied_to_redirect_rule(
     assert any(f["type"] == "RequestRedirect" for f in http_rule["filters"])
     https_rule = https_call.args[0].spec["rules"][0]
     assert STRIP_PREFIX_FILTER in https_rule["filters"]
+
+
+L4_ROUTES = json.dumps(
+    [
+        {
+            "name": "mqtts",
+            "protocol": "tls-terminate",
+            "port": 8883,
+            "hostname": "mqtt.example.com",
+            "service": "emqx",
+            "service_port": 1883,
+        },
+        {
+            "name": "quic",
+            "protocol": "udp",
+            "port": 14567,
+            "service": "emqx",
+            "service_port": 14567,
+        },
+    ]
+)
+
+
+def _provider_data(accepted: list[str]) -> dict[str, str]:
+    return {**GATEWAY_ROUTE_PROVIDER_DATA, "l4_listeners": json.dumps(accepted)}
+
+
+def _patched_names(client: "LightkubeClient") -> list[str]:
+    return [call.args[1] for call in client.patch.call_args_list]  # type: ignore[attr-defined]
+
+
+def test_gateway_route_l4_only_mode(
+    context_k8s: ops.testing.Context["IngressConfiguratorCharm"], mock_lightkube: "LightkubeClient"
+):
+    """
+    arrange: l4-routes set, no ingress relation, provider accepting both listeners.
+    act: trigger config-changed.
+    assert: the listeners are requested without a hostname, both routes are applied and the
+        status is Active.
+    """
+    state = ops.testing.State(
+        config={"l4-routes": L4_ROUTES},
+        relations=[
+            ops.testing.Relation(
+                endpoint="gateway-route",
+                remote_app_data=_provider_data(["tls-terminate-8883", "udp-14567"]),
+            ),
+        ],
+        leader=True,
+    )
+
+    out = context_k8s.run(context_k8s.on.config_changed(), state)
+
+    assert out.unit_status == ops.testing.ActiveStatus("Ready")
+    app_data: dict[str, str] = out.get_relations("gateway-route")[0].local_app_data
+    assert json.loads(app_data["hostname"]) is None
+    assert [item["port"] for item in json.loads(app_data["l4_listeners"])] == [8883, 14567]
+    assert sorted(_patched_names(mock_lightkube)) == [
+        "ingress-configurator-l4-mqtts",
+        "ingress-configurator-l4-quic",
+    ]
+    mock_lightkube.apply.assert_not_called()  # type: ignore[attr-defined]
+
+
+def test_gateway_route_l4_only_waits_for_rejected_listener(
+    context_k8s: ops.testing.Context["IngressConfiguratorCharm"], mock_lightkube: "LightkubeClient"
+):
+    """
+    arrange: l4-routes set and a provider that only accepted the UDP listener.
+    act: trigger config-changed.
+    assert: only the accepted route is applied and the status names the missing listener.
+    """
+    state = ops.testing.State(
+        config={"l4-routes": L4_ROUTES},
+        relations=[
+            ops.testing.Relation(
+                endpoint="gateway-route",
+                remote_app_data=_provider_data(["udp-14567"]),
+            ),
+        ],
+        leader=True,
+    )
+
+    out = context_k8s.run(context_k8s.on.config_changed(), state)
+
+    assert out.unit_status == ops.testing.WaitingStatus(
+        "Waiting for the gateway to accept: tls-terminate-8883"
+    )
+    assert _patched_names(mock_lightkube) == ["ingress-configurator-l4-quic"]
+
+
+@pytest.mark.usefixtures("mock_lightkube")
+def test_gateway_route_l4_only_waits_for_provider_data(
+    context_k8s: ops.testing.Context["IngressConfiguratorCharm"],
+):
+    """
+    arrange: l4-routes set and a gateway-route relation without provider data.
+    act: trigger config-changed.
+    assert: the listeners are published and the charm waits.
+    """
+    state = ops.testing.State(
+        config={"l4-routes": L4_ROUTES},
+        relations=[ops.testing.Relation(endpoint="gateway-route")],
+        leader=True,
+    )
+
+    out = context_k8s.run(context_k8s.on.config_changed(), state)
+
+    assert isinstance(out.unit_status, ops.testing.WaitingStatus)
+    app_data: dict[str, str] = out.get_relations("gateway-route")[0].local_app_data
+    assert "l4_listeners" in app_data
+
+
+@pytest.mark.usefixtures("mock_lightkube")
+def test_gateway_route_invalid_l4_routes(
+    context_k8s: ops.testing.Context["IngressConfiguratorCharm"],
+):
+    """
+    arrange: l4-routes that is not valid JSON.
+    act: trigger config-changed.
+    assert: the unit is blocked with the reason.
+    """
+    state = ops.testing.State(
+        config={"l4-routes": "{oops"},
+        relations=[
+            ops.testing.Relation(
+                endpoint="gateway-route", remote_app_data=GATEWAY_ROUTE_PROVIDER_DATA
+            ),
+        ],
+        leader=True,
+    )
+
+    out = context_k8s.run(context_k8s.on.config_changed(), state)
+
+    assert isinstance(out.unit_status, ops.testing.BlockedStatus)
+    assert out.unit_status.message.startswith("Invalid l4-routes:")
+
+
+def test_gateway_route_adapter_mode_with_l4_routes(
+    context_k8s: ops.testing.Context["IngressConfiguratorCharm"], mock_lightkube: "LightkubeClient"
+):
+    """
+    arrange: an ingress relation, a hostname and l4-routes.
+    act: trigger config-changed.
+    assert: the HTTPRoutes and the accepted L4 routes are applied and the requirer data carries
+        both the hostname and the listeners.
+    """
+    state = ops.testing.State(
+        config={"hostname": "example.com", "l4-routes": L4_ROUTES},
+        relations=[
+            ops.testing.Relation(
+                endpoint="ingress",
+                remote_app_data=INGRESS_REMOTE_APP_DATA,
+                remote_units_data=INGRESS_REMOTE_UNITS_DATA,
+            ),
+            ops.testing.Relation(
+                endpoint="gateway-route",
+                remote_app_data=_provider_data(["tls-terminate-8883", "udp-14567"]),
+            ),
+        ],
+        leader=True,
+    )
+
+    out = context_k8s.run(context_k8s.on.config_changed(), state)
+
+    assert out.unit_status == ops.testing.ActiveStatus("Ready")
+    app_data: dict[str, str] = out.get_relations("gateway-route")[0].local_app_data
+    assert app_data["hostname"] == '"example.com"'
+    assert len(json.loads(app_data["l4_listeners"])) == 2
+    assert mock_lightkube.apply.call_count == 2  # type: ignore[attr-defined]
+    assert len(_patched_names(mock_lightkube)) == 2

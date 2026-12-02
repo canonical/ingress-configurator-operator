@@ -51,6 +51,16 @@ of the related workload.
 Without an `ingress` relation, the unit only exposes the `l4-routes`, which suits workloads
 that are not charmed or that live in another model.
 
+## Requirements on the integrator
+
+The integrator must run in gateway-route mode: it blocks if `external-hostname` is set or an `ingress`
+relation exists next to the `gateway-route` relation. HTTP workloads of the same model are then exposed
+through the integrator's `extra-routes` option. Certificates for `tls-terminate` come from the
+integrator's TLS provider relation or its `tls-secret-name` option.
+
+The `Gateway` services scale horizontally with the proxy replicas of the gateway controller.
+Open QUIC handshakes can fail once while proxy pods are replaced, and clients retry.
+
 ## Check the result
 
 A route is only applied after the provider accepted its listener. While a listener is missing,

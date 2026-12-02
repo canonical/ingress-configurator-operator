@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Each revision is versioned by the date of the revision.
 
+## 2026-12-01
+
+- Add the `l4-routes` option to expose TCP, TLS-terminated and UDP services through dedicated
+  listeners of the Gateway. The listeners are requested over the `gateway-route` relation and a
+  `TCPRoute` or `UDPRoute` is created once `gateway-api-integrator` accepted the listener. The
+  option works next to an `ingress` relation and on its own, in which case the unit no longer
+  blocks with "Ingress relation required.".
+- Update the `gateway_route` library to LIBPATCH 4.
+
 ## 2026-11-17
 
 - Allow config-driven (integrator) `haproxy-route` on Kubernetes. The charm no longer blocks with

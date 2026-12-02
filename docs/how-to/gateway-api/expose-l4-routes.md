@@ -55,8 +55,8 @@ that are not charmed or that live in another model.
 
 The integrator must run in gateway-route mode: it blocks if `external-hostname` is set or an `ingress`
 relation exists next to the `gateway-route` relation. HTTP workloads of the same model are then exposed
-through the integrator's `extra-routes` option. Certificates for `tls-terminate` come from the
-integrator's TLS provider relation or its `tls-secret-name` option.
+through the `extra-routes` option of the integrator. Certificates for `tls-terminate` come from a
+TLS provider relation or from the `tls-secret-name` option of the integrator.
 
 The `Gateway` services scale horizontally with the proxy replicas of the gateway controller.
 Open QUIC handshakes can fail once while proxy pods are replaced, and clients retry.

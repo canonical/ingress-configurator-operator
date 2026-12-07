@@ -24,7 +24,7 @@ ROUTES = parse_l4_routes(
     '[{"name": "mqtts", "protocol": "tls-terminate", "port": 8883,'
     ' "hostname": "mqtt.example.com", "service": "emqx", "service_port": 1883},'
     ' {"name": "tunnel", "protocol": "tcp", "port": 4433,'
-    ' "service": "tunnel-envoy", "service_port": 4433},'
+    ' "service": "tunnel-gateway", "service_port": 4433},'
     ' {"name": "quic", "protocol": "udp", "port": 14567,'
     ' "service": "emqx", "service_port": 14567}]'
 )

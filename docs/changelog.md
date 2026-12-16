@@ -10,8 +10,8 @@ Each revision is versioned by the date of the revision.
 
 ## 2026-12-16
 
-- Replaced the vendored `cache-config` interface module with the shared
-  `content-cache-config` package from content-cache-operator, installed as a
+- Replaced the repository-local copy of the `cache-config` interface module with the
+  shared `content-cache-config` package from content-cache-operator, installed as a
   commit-pinned git dependency.
 - Cache configuration validation now comes from the shared library, including
   stricter nginx status-code, time, size and backend-hostname checks.

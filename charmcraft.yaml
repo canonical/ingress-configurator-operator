@@ -12,6 +12,9 @@ parts:
   charm:
     source: .
     plugin: uv
+    build-packages:
+      # Required for uv to fetch the content-cache-config git dependency.
+      - git
     build-snaps:
       - astral-uv
 name: ingress-configurator

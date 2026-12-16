@@ -38,7 +38,13 @@ ANY_CHARM_APP_NAME = "any-charm-backend"
 HTTPS_BACKEND_APP_NAME = "any-charm-https-backend"
 CONTENT_CACHE_APP_NAME = "content-cache"
 CONTENT_CACHE_CHANNEL = "1/edge"
-CONTENT_CACHE_REVISION = 532
+# Deliberately pinned to a pre-shared-library content-cache revision (the shared
+# library was introduced in rev550). Do not bump this: it is the legacy-provider
+# parameter used by test_cache_config.py.
+LEGACY_CONTENT_CACHE_REVISION = 532
+# Current content-cache 1/edge revision, which uses the shared content-cache-config
+# library. Bump this when validating a newer provider.
+CONTENT_CACHE_REVISION = 554
 INGRESS_REQUIRER_APP_NAME = "ingress-requirer"
 APP_NAME = "ingress-configurator"
 
@@ -69,9 +75,21 @@ GATEWAY_BACKEND_OPEN_PATH = "/api/v1"
 GATEWAY_BACKEND_OPEN_BODY = "ok from open-ports backend"
 
 
+@pytest.fixture(scope="module", name="content_cache_revision")
+def content_cache_revision_fixture() -> int:
+    """Default content-cache revision; parametrized by tests that cover many providers."""
+    return CONTENT_CACHE_REVISION
+
+
 @pytest.fixture(scope="module", name="juju_lxd")
-def juju_lxd_fixture(request: pytest.FixtureRequest):
-    """Create a temporary model on the Concierge LXD controller."""
+def juju_lxd_fixture(request: pytest.FixtureRequest, content_cache_revision: int):
+    """Create a temporary model on the Concierge LXD controller.
+
+    Args:
+        request: Pytest fixture request.
+        content_cache_revision: The content-cache revision to test. This dependency
+            ensures a separate model is created for each parametrized revision.
+    """
     keep_models = bool(request.config.getoption("--keep-models"))
     with jubilant.temp_model(keep=keep_models, controller="concierge-lxd") as juju:
         juju.wait_timeout = JUJU_WAIT_TIMEOUT
@@ -331,11 +349,12 @@ def any_charm_backend_https_fixture(pytestconfig: pytest.Config, juju_lxd: jubil
 
 
 @pytest.fixture(scope="module", name="content_cache")
-def content_cache_fixture(juju_lxd: jubilant.Juju):
+def content_cache_fixture(juju_lxd: jubilant.Juju, content_cache_revision: int):
     """Deploy content-cache from the 1/edge channel.
 
     Args:
         juju_lxd: Jubilant Juju instance for the LXD model.
+        content_cache_revision: The content-cache Charmhub revision to deploy.
 
     Yields:
         The content-cache application name.
@@ -347,7 +366,7 @@ def content_cache_fixture(juju_lxd: jubilant.Juju):
         charm="content-cache",
         app=CONTENT_CACHE_APP_NAME,
         channel=CONTENT_CACHE_CHANNEL,
-        revision=CONTENT_CACHE_REVISION,
+        revision=content_cache_revision,
         base="ubuntu@24.04",
     )
     yield CONTENT_CACHE_APP_NAME

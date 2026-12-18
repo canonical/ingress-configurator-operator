@@ -41,12 +41,13 @@ def test_from_connection_info():
     assert "secret" not in repr(s3_state)
 
 
-@pytest.mark.parametrize("missing", ["access-key", "secret-key"])
-def test_from_connection_info_without_credentials_returns_none(missing: str):
+@pytest.mark.parametrize("missing", ["access-key", "secret-key", "bucket", "endpoint"])
+def test_from_connection_info_incomplete_returns_none(missing: str):
     """
-    arrange: connection info without one of the keys, as before s3-integrator shares them.
+    arrange: connection info without one of the keys, the bucket or the endpoint, as before
+        s3-integrator is fully configured.
     act: build the S3 state.
-    assert: None is returned, so the charm waits for the credentials.
+    assert: None is returned rather than an error, so the site is served without S3.
     """
     info = {key: value for key, value in INFO.items() if key != missing}
 
@@ -70,19 +71,6 @@ def test_from_connection_info_without_optional_fields():
 
     assert s3_state is not None
     assert s3_state.region is None
-
-
-def test_from_connection_info_without_endpoint():
-    """
-    arrange: connection info without an endpoint.
-    act: build the S3 state.
-    assert: InvalidS3StateError is raised, since the endpoint cannot be checked against the
-        backend configuration.
-    """
-    info = {key: value for key, value in INFO.items() if key != "endpoint"}
-
-    with pytest.raises(InvalidS3StateError, match="must provide an endpoint"):
-        _build(info)
 
 
 @pytest.mark.parametrize(
@@ -123,6 +111,14 @@ def test_from_connection_info_endpoint_matching_backend(endpoint, protocol, port
 @pytest.mark.parametrize(
     "endpoint, protocol, ports, hostname, message",
     [
+        pytest.param(
+            "https://radosgw.example.com",
+            "https",
+            (443,),
+            None,
+            "cache-backend-hostname config required",
+            id="no cache-backend-hostname",
+        ),
         pytest.param(
             "http://radosgw.example.com",
             "https",
@@ -186,7 +182,6 @@ def test_from_connection_info_endpoint_mismatch(endpoint, protocol, ports, hostn
 @pytest.mark.parametrize(
     "extra, message",
     [
-        pytest.param({"bucket": ""}, "must provide a bucket", id="no bucket"),
         pytest.param({"s3-uri-style": "host"}, "s3-uri-style", id="virtual-host style"),
         pytest.param({"s3-api-version": "2"}, "s3-api-version", id="SigV2"),
         pytest.param({"path": "/images"}, "path", id="path prefix"),

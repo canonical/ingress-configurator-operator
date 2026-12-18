@@ -1345,46 +1345,44 @@ def test_s3_credentials_are_re_encrypted_after_key_change(
     )
 
 
-def test_s3_waits_for_content_cache_encryption_key(
+@pytest.mark.parametrize(
+    "s3_remote_app_data, share_key",
+    [
+        pytest.param({"version": "1"}, True, id="s3-integrator sent nothing"),
+        pytest.param({"bucket": ""}, True, id="no bucket"),
+        pytest.param({"endpoint": ""}, True, id="no endpoint"),
+        pytest.param({}, False, id="content-cache key not shared yet"),
+    ],
+)
+def test_s3_not_ready_serves_without_s3(
     context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+    s3_remote_app_data: dict,
+    share_key: bool,
 ):
     """
-    arrange: s3-credentials ready, but content-cache has not shared its key yet.
+    arrange: s3-credentials related, but s3-integrator has not sent everything yet or
+        content-cache has not shared its key; S3 fields were published earlier.
     act: trigger a config-changed event.
-    assert: the bucket is sent without credentials (content-cache waits rather than serving
-        anonymously) and the unit waits for the key.
+    assert: nothing is blocked: the cache-config is published without S3 fields (the earlier
+        ones are erased), haproxy-route is published and the unit is ready.
     """
-    relations, secrets, _ = _s3_relations(share_key=False)
-    state = ops.testing.State(
-        config=S3_BACKEND_CONFIG,
-        relations=[ops.testing.Relation("haproxy-route"), *relations],
-        secrets=secrets,
-        leader=True,
+    relations, secrets, _ = _s3_relations(
+        share_key=share_key,
+        cache_local_app_data={"s3_bucket": "example-cache-site", "s3_credentials_encrypted": "x"},
     )
-
-    out = context_machine.run(context_machine.on.config_changed(), state)
-
-    assert out.unit_status == ops.testing.WaitingStatus(
-        "Waiting for content-cache to share the S3 encryption key."
-    )
-    cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
-    assert cache_data["s3_bucket"] == "example-cache-site"
-    assert "s3_credentials_encrypted" not in cache_data
-
-
-def test_s3_waits_for_credentials(
-    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
-):
-    """
-    arrange: s3-credentials related, but s3-integrator has not shared the keys yet.
-    act: trigger a config-changed event.
-    assert: the unit waits for the credentials.
-    """
-    _, secrets, _ = _s3_relations()
-    s3_relation = ops.testing.Relation("s3-credentials", remote_app_data={"version": "1"})
-    cache_relation = ops.testing.Relation(
-        "cache-config", remote_units_data={0: {"cache-backend": "http://10.1.0.5:9000"}}
-    )
+    s3_relation, cache_relation = relations
+    if s3_remote_app_data.get("version"):
+        s3_relation = ops.testing.Relation(
+            "s3-credentials", remote_app_name="s3-integrator", remote_app_data=s3_remote_app_data
+        )
+    elif s3_remote_app_data:
+        s3_relation = ops.testing.Relation(
+            "s3-credentials",
+            remote_app_name="s3-integrator",
+            remote_app_data={**s3_relation.remote_app_data, **s3_remote_app_data},
+            local_app_data=s3_relation.local_app_data,
+            local_unit_data=s3_relation.local_unit_data,
+        )
     state = ops.testing.State(
         config=S3_BACKEND_CONFIG,
         relations=[ops.testing.Relation("haproxy-route"), s3_relation, cache_relation],
@@ -1394,7 +1392,11 @@ def test_s3_waits_for_credentials(
 
     out = context_machine.run(context_machine.on.config_changed(), state)
 
-    assert out.unit_status == ops.testing.WaitingStatus("Waiting for S3 credentials.")
+    assert out.unit_status == ops.testing.ActiveStatus("Ready")
+    cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
+    assert cache_data["backends"]
+    assert not {key for key in cache_data if key.startswith("s3_")}
+    assert out.get_relations("haproxy-route")[0].local_app_data
 
 
 @pytest.mark.parametrize(
@@ -1418,12 +1420,6 @@ def test_s3_waits_for_credentials(
             {},
             "s3 endpoint port 8443 does not match backend-ports [443]",
             id="endpoint port mismatch",
-        ),
-        pytest.param(
-            {"endpoint": ""},
-            {},
-            "s3-credentials must provide an endpoint",
-            id="no endpoint",
         ),
         pytest.param(
             {"s3-uri-style": "host"},

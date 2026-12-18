@@ -670,12 +670,6 @@ class IngressConfiguratorCharm(ops.CharmBase):
             logger.exception("Invalid cache-config relation data: %s", exc)
             self.unit.status = ops.BlockedStatus("Invalid cache-config configuration")
             return False
-        if s3_fields and not s3_fields.get(S3_CREDENTIALS_ENCRYPTED_FIELD):
-            # content-cache does not serve the site until it gets the credentials.
-            self.unit.status = ops.WaitingStatus(
-                "Waiting for content-cache to share the S3 encryption key."
-            )
-            return False
         return True
 
     def _get_s3_cache_config(
@@ -683,22 +677,21 @@ class IngressConfiguratorCharm(ops.CharmBase):
     ) -> dict[str, str | None] | None:
         """Build the S3 fields of the cache-config relation data.
 
+        S3 signing is added on top of the cached site: until s3-integrator has shared the
+        bucket, endpoint and keys, and content-cache its encryption key, no S3 field is sent
+        and the site keeps being served as before. The S3 fields are only sent together with
+        the encrypted credentials, so content-cache never holds the site back waiting for them.
+
         Args:
             charm_state: The current state of the haproxy-route relation.
             backend_hostname: The configured cache-backend-hostname.
 
         Returns:
-            The S3 fields (empty without the s3-credentials relation), or None if they cannot
-            be built yet, in which case the unit status has been set.
+            The S3 fields, empty while S3 is not used or not ready, or None when the S3
+            configuration is invalid, in which case the unit is blocked.
         """
         if self.model.get_relation(S3_RELATION) is None:
             return {}
-        if not backend_hostname:
-            self.unit.status = ops.BlockedStatus(
-                "cache-backend-hostname config required with the s3-credentials relation "
-                "(it is part of the S3 request signature)"
-            )
-            return None
         try:
             s3_state = S3State.from_connection_info(
                 self._s3.get_storage_connection_info(),
@@ -711,17 +704,17 @@ class IngressConfiguratorCharm(ops.CharmBase):
             self.unit.status = ops.BlockedStatus(str(exc))
             return None
         if s3_state is None:
-            self.unit.status = ops.WaitingStatus("Waiting for S3 credentials.")
-            return None
-
-        fields: dict[str, str | None] = {
+            logger.info("s3-credentials data is incomplete, serving without S3 signing")
+            return {}
+        if not (key := self._cache_config.get_s3_encryption_key()):
+            logger.info("Waiting for content-cache's S3 encryption key, serving without signing")
+            return {}
+        return {
             "s3_bucket": s3_state.bucket,
             "s3_endpoint": s3_state.endpoint,
             "s3_region": s3_state.region,
+            S3_CREDENTIALS_ENCRYPTED_FIELD: self._encrypt_s3_credentials(key, s3_state),
         }
-        if key := self._cache_config.get_s3_encryption_key():
-            fields[S3_CREDENTIALS_ENCRYPTED_FIELD] = self._encrypt_s3_credentials(key, s3_state)
-        return fields
 
     def _encrypt_s3_credentials(self, key: str, s3_state: S3State) -> str:
         """Encrypt the S3 credentials, keeping the published value if it is still current.

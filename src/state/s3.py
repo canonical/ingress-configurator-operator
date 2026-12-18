@@ -52,7 +52,11 @@ class S3State:
     ) -> Self | None:
         """Build the S3 state from the s3-credentials relation data.
 
-        The s3 endpoint is required and must be the backend content-cache connects to: its
+        Missing values (the keys, bucket or endpoint) mean s3-integrator is not ready yet, which
+        is not an error: None is returned so the site keeps being served without S3 signing.
+        Values that are present but unusable raise InvalidS3StateError.
+
+        The s3 endpoint must be the backend content-cache connects to: its
         scheme and hostname must match backend-protocol and cache-backend-hostname, and every
         backend-port must be its port. The cache-config library enforces the same rule; checking it here
         gives a status naming this charm's configuration options.
@@ -67,15 +71,14 @@ class S3State:
             InvalidS3StateError: The connection information cannot be used by content-cache.
 
         Returns:
-            The S3 state, or None while the credentials have not been shared yet.
+            The S3 state, or None while the keys, bucket or endpoint have not been shared yet.
         """
         access_key = info.get("access-key")
         secret_key = info.get("secret-key")
-        if not access_key or not secret_key:
-            return None
         bucket = info.get("bucket")
-        if not bucket:
-            raise InvalidS3StateError("s3-credentials must provide a bucket")
+        endpoint = info.get("endpoint")
+        if not (access_key and secret_key and bucket and endpoint):
+            return None
         if (uri_style := info.get("s3-uri-style")) and uri_style != "path":
             raise InvalidS3StateError(
                 f"s3-uri-style {uri_style!r} not supported, content-cache only supports 'path'"
@@ -88,8 +91,6 @@ class S3State:
             raise InvalidS3StateError(
                 f"s3 path {path!r} not supported, content-cache serves the whole bucket"
             )
-        if not (endpoint := info.get("endpoint")):
-            raise InvalidS3StateError("s3-credentials must provide an endpoint")
         _check_endpoint(endpoint, backend_protocol, backend_ports, backend_hostname)
         return cls(
             bucket=bucket,
@@ -117,6 +118,11 @@ def _check_endpoint(
     Raises:
         InvalidS3StateError: The endpoint does not match the backend configuration.
     """
+    if not backend_hostname:
+        raise InvalidS3StateError(
+            "cache-backend-hostname config required with the s3-credentials relation "
+            "(it is part of the S3 request signature)"
+        )
     parsed = urlparse(endpoint)
     if parsed.scheme != backend_protocol:
         raise InvalidS3StateError(
@@ -124,7 +130,7 @@ def _check_endpoint(
             f"{backend_protocol!r}"
         )
     hostname = (parsed.hostname or "").lower()
-    if hostname != (backend_hostname or "").lower():
+    if hostname != backend_hostname.lower():
         raise InvalidS3StateError(
             f"s3 endpoint host {hostname!r} does not match cache-backend-hostname "
             f"{backend_hostname!r}"

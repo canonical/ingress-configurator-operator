@@ -64,11 +64,18 @@ offering side. So the credentials are never sent as a secret or in plain text: C
 shares an encryption key through a Juju secret, and Ingress Configurator sends the credentials
 encrypted with it.
 
-The unit is blocked when:
+Until the S3 relation provides the access key, secret key, bucket and endpoint, and Content
+Cache has shared its encryption key, the site is served without S3 signing, as without the
+relation. Nothing waits or blocks on missing values; the S3 fields are only sent together with
+the encrypted credentials.
 
-- the `s3-credentials` relation exists without the `cache-config` relation,
+Once the S3 values are provided, the unit is blocked when:
+
 - `cache-backend-hostname` is not set,
-- the S3 relation does not provide an `endpoint`, or it does not match `backend-protocol` and
-  `cache-backend-hostname`, or `backend-ports` is not just its port,
+- the S3 `endpoint` does not match `backend-protocol` and `cache-backend-hostname`, or
+  `backend-ports` is not just its port,
 - the S3 relation sets a `path`, an `s3-uri-style` other than `path`, or an `s3-api-version`
   other than `4`, which Content Cache does not support.
+
+The unit is also blocked when the `s3-credentials` relation exists without the `cache-config`
+relation.

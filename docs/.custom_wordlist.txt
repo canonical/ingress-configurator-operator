@@ -7,3 +7,5 @@ healthcheck
 healthchecks
 HTTPRoute
 proxied
+Fernet
+integrator

@@ -18,6 +18,8 @@ from charms.content_cache.v0.cache_config import (
     CacheConfigInvalidRelationDataError,
     CacheConfigRequirer,
     InvalidCacheBackendsDataError,
+    decrypt_s3_credentials,
+    encrypt_s3_credentials,
 )
 from charms.gateway_api_integrator.v1.gateway_route import (
     GATEWAY_ROUTE_RELATION_NAME as GATEWAY_ROUTE_RELATION,
@@ -39,6 +41,7 @@ from charms.haproxy.v2.haproxy_route import HaproxyRouteRequirer
 from charms.traefik_k8s.v2.ingress import DEFAULT_RELATION_NAME as INGRESS_RELATION
 from charms.traefik_k8s.v2.ingress import IngressPerAppProvider, IngressRequirerData
 from lightkube import Client
+from object_storage import S3Requirer
 
 from helpers import truncate_k8s_resource_name
 from http_route import (
@@ -67,8 +70,12 @@ from state.haproxy_route_tcp import (
     HaproxyRouteTcpState,
     InvalidHaproxyRouteTcpStateError,
 )
+from state.s3 import InvalidS3StateError, S3State
 
 logger = logging.getLogger(__name__)
+
+S3_RELATION = "s3-credentials"
+S3_CREDENTIALS_ENCRYPTED_FIELD = "s3_credentials_encrypted"
 
 
 class IngressConfiguratorCharm(ops.CharmBase):
@@ -86,6 +93,7 @@ class IngressConfiguratorCharm(ops.CharmBase):
         self._haproxy_route_tcp = HaproxyRouteTcpRequirer(self, HAPROXY_ROUTE_TCP_RELATION)
         self._gateway_route = GatewayRouteRequirer(self)
         self._cache_config = CacheConfigRequirer(self)
+        self._s3 = S3Requirer(self, S3_RELATION)
 
         self._ingress = IngressPerAppProvider(self)
         self.framework.observe(self.on.config_changed, self._reconcile)
@@ -116,6 +124,10 @@ class IngressConfiguratorCharm(ops.CharmBase):
         self.framework.observe(
             self.on[CACHE_CONFIG_RELATION_NAME].relation_broken, self._reconcile
         )
+        self.framework.observe(self._s3.on.storage_connection_info_changed, self._reconcile)
+        self.framework.observe(self._s3.on.storage_connection_info_gone, self._reconcile)
+        # content-cache may rotate the key it shares to encrypt the S3 credentials.
+        self.framework.observe(self.on.secret_changed, self._reconcile)
         self.framework.observe(self.on.update_status, self._on_update_status)
 
         # Action handlers
@@ -159,6 +171,12 @@ class IngressConfiguratorCharm(ops.CharmBase):
         ):
             self.unit.status = ops.BlockedStatus(
                 f"cache-config is not supported for the {relation.name} relation"
+            )
+            return
+
+        if self.model.get_relation(S3_RELATION) and self._cache_config.relation is None:
+            self.unit.status = ops.BlockedStatus(
+                "s3-credentials relation requires the cache-config relation"
             )
             return
 
@@ -630,6 +648,10 @@ class IngressConfiguratorCharm(ops.CharmBase):
             )
             return False
 
+        s3_fields = self._get_s3_cache_config(charm_state, backend_hostname)
+        if s3_fields is None:
+            return False
+
         cache_config_state = CacheConfigState.from_charm(self)
         backends = [
             f"{charm_state.backend_protocol}://{_format_backend_host(addr)}:{port}"
@@ -641,12 +663,86 @@ class IngressConfiguratorCharm(ops.CharmBase):
                 backends=backends,
                 backend_hostname=backend_hostname,
                 **cache_config_state.__dict__,
+                **s3_fields,
             )
         except CacheConfigInvalidRelationDataError as exc:
             logger.exception("Invalid cache-config relation data: %s", exc)
             self.unit.status = ops.BlockedStatus("Invalid cache-config configuration")
             return False
+        if s3_fields and not s3_fields.get(S3_CREDENTIALS_ENCRYPTED_FIELD):
+            # content-cache does not serve the site until it gets the credentials.
+            self.unit.status = ops.WaitingStatus(
+                "Waiting for content-cache to share the S3 encryption key."
+            )
+            return False
         return True
+
+    def _get_s3_cache_config(
+        self, charm_state: HaproxyRouteState, backend_hostname: str | None
+    ) -> dict[str, str | None] | None:
+        """Build the S3 fields of the cache-config relation data.
+
+        Args:
+            charm_state: The current state of the haproxy-route relation.
+            backend_hostname: The configured cache-backend-hostname.
+
+        Returns:
+            The S3 fields (empty without the s3-credentials relation), or None if they cannot
+            be built yet, in which case the unit status has been set.
+        """
+        if self.model.get_relation(S3_RELATION) is None:
+            return {}
+        if not backend_hostname:
+            self.unit.status = ops.BlockedStatus(
+                "cache-backend-hostname config required with the s3-credentials relation "
+                "(it is part of the S3 request signature)"
+            )
+            return None
+        try:
+            s3_state = S3State.from_connection_info(
+                self._s3.get_storage_connection_info(),
+                backend_protocol=charm_state.backend_protocol,
+                backend_ports=charm_state.backend_ports,
+                backend_hostname=backend_hostname,
+            )
+        except InvalidS3StateError as exc:
+            logger.error("Invalid s3-credentials data: %s", exc)
+            self.unit.status = ops.BlockedStatus(str(exc))
+            return None
+        if s3_state is None:
+            self.unit.status = ops.WaitingStatus("Waiting for S3 credentials.")
+            return None
+
+        fields: dict[str, str | None] = {
+            "s3_bucket": s3_state.bucket,
+            "s3_region": s3_state.region,
+        }
+        if key := self._cache_config.get_s3_encryption_key():
+            fields[S3_CREDENTIALS_ENCRYPTED_FIELD] = self._encrypt_s3_credentials(key, s3_state)
+        return fields
+
+    def _encrypt_s3_credentials(self, key: str, s3_state: S3State) -> str:
+        """Encrypt the S3 credentials, keeping the published value if it is still current.
+
+        Fernet output differs on every call, so re-encrypting unchanged credentials would
+        change the relation data, and make content-cache reload nginx, on every reconcile.
+
+        Args:
+            key: The encryption key shared by content-cache.
+            s3_state: The S3 bucket and credentials.
+
+        Returns:
+            The encrypted credentials.
+        """
+        relation = self._cache_config.relation
+        if relation is not None and self.unit.is_leader():
+            published = relation.data[self.app].get(S3_CREDENTIALS_ENCRYPTED_FIELD)
+            current = (s3_state.bucket, s3_state.access_key, s3_state.secret_key)
+            if published and decrypt_s3_credentials(key, published) == current:
+                return published
+        return encrypt_s3_credentials(
+            key, s3_state.bucket, s3_state.access_key, s3_state.secret_key
+        )
 
 
 def _format_backend_host(address: object) -> str:

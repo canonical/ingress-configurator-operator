@@ -41,6 +41,9 @@ requires:
   cache-config:
     interface: content-cache-config
     limit: 1
+  s3-credentials:
+    interface: s3
+    limit: 1
 
 provides:
   ingress:

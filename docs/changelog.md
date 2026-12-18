@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Each revision is versioned by the date of the revision.
 
+## 2026-12-18
+
+- Added the `s3-credentials` relation: the bucket and its credentials are sent encrypted to
+  content-cache, so it can serve a private S3 bucket without public ACLs.
+
 ## 2026-11-17
 
 - Allow config-driven (integrator) `haproxy-route` on Kubernetes. The charm no longer blocks with

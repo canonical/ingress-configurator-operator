@@ -7,6 +7,13 @@ This library implements the requirer side of the ``cache-config`` interface, use
 configure the [content-cache](https://charmhub.io/content-cache) charm with backend
 origins, healthcheck parameters and caching rules, and to read back the URL that
 content-cache serves on.
+
+When the backends are a private S3 bucket, the requirer also sends the bucket and its
+credentials so content-cache can sign its backend requests. The requirer usually consumes
+content-cache's offer from another model, and Juju does not let the consuming side of a
+cross-model relation share a secret with the offering side. So content-cache shares a
+per-relation Fernet key through a Juju secret (``s3_encryption_secret``), and the requirer
+sends the credentials encrypted with it (``s3_credentials_encrypted``).
 """
 
 import dataclasses
@@ -17,6 +24,7 @@ import re
 import typing
 
 import ops
+from cryptography.fernet import Fernet, InvalidToken
 from ops.framework import Object
 from ops.model import RelationDataTypeError
 from pydantic import (
@@ -34,12 +42,14 @@ from pydantic.dataclasses import dataclass
 # Therefore the LIBID/LIBAPI/LIBPATCH entries here are dummy values
 LIBID = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 LIBAPI = 0
-LIBPATCH = 1
+LIBPATCH = 2
 
 logger = logging.getLogger(__name__)
 
 CACHE_CONFIG_RELATION_NAME = "cache-config"
 CACHE_BACKEND_FIELD_NAME = "cache-backend"
+S3_ENCRYPTION_SECRET_FIELD_NAME = "s3_encryption_secret"
+S3_ENCRYPTION_KEY_SECRET_FIELD = "encryption-key"
 
 _MIN_STATUS_CODE = 100
 _MAX_STATUS_CODE = 999
@@ -54,6 +64,9 @@ _PATH_PATTERN = re.compile(r"[/\w.\-~!$&'()*+,;=:@]+", re.IGNORECASE)
 # but is kept so the pattern stays byte-identical to the provider's.
 _HOSTNAME_SEGMENT_PATTERN = re.compile(r"(?!-)[A-Z\d-]{1,63}(?<!-)$", re.IGNORECASE)
 _URL_ADAPTER: TypeAdapter[AnyHttpUrl] = TypeAdapter(AnyHttpUrl)
+# S3 bucket and region rules, copied from content-cache.
+_S3_BUCKET_PATTERN = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_S3_REGION_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 class CacheConfigError(Exception):
@@ -247,6 +260,84 @@ def _validate_proxy_cache_valid(value: str) -> str:
     return value
 
 
+def _validate_s3_bucket(value: str) -> str:
+    """Validate an S3 bucket name against the rules content-cache applies.
+
+    Args:
+        value: The value to validate.
+
+    Raises:
+        ValueError: When the bucket name is invalid.
+
+    Returns:
+        The validated value.
+    """
+    if _S3_BUCKET_PATTERN.fullmatch(value) is None or ".." in value:
+        raise ValueError(
+            "Bucket name must be 3-63 characters of lowercase letters, digits, dots and "
+            f"hyphens, starting and ending with a letter or digit: {value!r}"
+        )
+    return value
+
+
+def _validate_s3_region(value: str) -> str:
+    """Validate an S3 region against the rules content-cache applies.
+
+    Args:
+        value: The value to validate.
+
+    Raises:
+        ValueError: When the region contains other characters than letters, digits, _ or -.
+
+    Returns:
+        The validated value.
+    """
+    if _S3_REGION_PATTERN.fullmatch(value) is None:
+        raise ValueError(f"Region must be letters, digits, '_' or '-' only: {value!r}")
+    return value
+
+
+def encrypt_s3_credentials(key: str, bucket: str, access_key: str, secret_key: str) -> str:
+    """Encrypt S3 credentials with the key content-cache shared.
+
+    The bucket is part of the encrypted payload; content-cache checks it matches s3_bucket.
+
+    Args:
+        key: The Fernet key read with CacheConfigRequirer.get_s3_encryption_key.
+        bucket: The S3 bucket the credentials are for.
+        access_key: The S3 access key.
+        secret_key: The S3 secret key.
+
+    Returns:
+        The encrypted credentials, to publish as s3_credentials_encrypted.
+    """
+    plaintext = json.dumps({"bucket": bucket, "access-key": access_key, "secret-key": secret_key})
+    return Fernet(key.encode("ascii")).encrypt(plaintext.encode()).decode("ascii")
+
+
+def decrypt_s3_credentials(key: str, payload: str) -> tuple[str, str, str] | None:
+    """Decrypt credentials encrypted with encrypt_s3_credentials.
+
+    Args:
+        key: The Fernet key.
+        payload: The encrypted credentials.
+
+    Returns:
+        The (bucket, access key, secret key) tuple, or None if the payload cannot be decrypted
+        with this key or is malformed.
+    """
+    try:
+        content = json.loads(Fernet(key.encode("ascii")).decrypt(payload.encode("ascii")))
+    except (InvalidToken, ValueError):
+        return None
+    if not isinstance(content, dict):
+        return None
+    values = (content.get("bucket"), content.get("access-key"), content.get("secret-key"))
+    if not all(isinstance(value, str) for value in values):
+        return None
+    return typing.cast(tuple[str, str, str], values)
+
+
 _Backend = typing.Annotated[str, AfterValidator(_validate_http_url)]
 _StatusCode = typing.Annotated[int, Field(ge=_MIN_STATUS_CODE, le=_MAX_STATUS_CODE)]
 _ProxyCacheValid = typing.Annotated[str, AfterValidator(_validate_proxy_cache_valid)]
@@ -267,6 +358,11 @@ class CacheConfigRequirerAppData:
         backend_hostname: SNI hostname for backend TLS. Required for https backends.
         cache_inactive: Time after which an unaccessed cached item is evicted from disk.
         cache_max_size: Maximum total disk space used by the cache. Empty means no limit.
+        s3_bucket: Private S3 bucket content-cache signs its backend requests for. Requires
+            backend_hostname, which is part of the signature.
+        s3_region: Region used in the S3 signature. Empty means content-cache's default.
+        s3_credentials_encrypted: The bucket's credentials, encrypted with
+            encrypt_s3_credentials. Requires s3_bucket.
     """
 
     backends: typing.Annotated[list[_Backend], Field(min_length=1)]
@@ -279,13 +375,17 @@ class CacheConfigRequirerAppData:
     backend_hostname: typing.Annotated[str, AfterValidator(_validate_hostname)] | None = None
     cache_inactive: typing.Annotated[str, AfterValidator(_validate_nginx_time)] = "10m"
     cache_max_size: typing.Annotated[str, AfterValidator(_validate_nginx_size)] = ""
+    s3_bucket: typing.Annotated[str, AfterValidator(_validate_s3_bucket)] | None = None
+    s3_region: typing.Annotated[str, AfterValidator(_validate_s3_region)] | None = None
+    s3_credentials_encrypted: str | None = None
 
     @model_validator(mode="after")
     def _validate_backends_and_hostname(self) -> "CacheConfigRequirerAppData":
-        """Validate that backends share one scheme and https backends have a hostname.
+        """Validate backend schemes, hostname and S3 fields.
 
         Raises:
-            ValueError: When schemes are mixed, or https backends have no hostname.
+            ValueError: When schemes are mixed, https backends or S3 signing have no
+                hostname, or S3 credentials are set without a bucket.
 
         Returns:
             The validated model.
@@ -295,6 +395,10 @@ class CacheConfigRequirerAppData:
             raise ValueError(f"All backends must share the same scheme, found: {sorted(schemes)}")
         if schemes == {"https"} and not self.backend_hostname:
             raise ValueError("backend_hostname is required for https backends")
+        if self.s3_bucket and not self.backend_hostname:
+            raise ValueError("backend_hostname is required when s3_bucket is set")
+        if self.s3_credentials_encrypted and not self.s3_bucket:
+            raise ValueError("s3_credentials_encrypted requires s3_bucket")
         return self
 
 
@@ -400,6 +504,9 @@ class CacheConfigRequirer(Object):
         backend_hostname: str | None = None,
         cache_inactive: str = "10m",
         cache_max_size: str = "",
+        s3_bucket: str | None = None,
+        s3_region: str | None = None,
+        s3_credentials_encrypted: str | None = None,
     ) -> None:
         """Publish the cache configuration to the provider.
 
@@ -417,6 +524,10 @@ class CacheConfigRequirer(Object):
             backend_hostname: SNI hostname for backend TLS verification.
             cache_inactive: Time after which an unaccessed cached item is evicted.
             cache_max_size: Maximum total disk space used by the cache.
+            s3_bucket: Private S3 bucket content-cache signs its backend requests for.
+            s3_region: Region used in the S3 signature.
+            s3_credentials_encrypted: The bucket's credentials, encrypted with
+                encrypt_s3_credentials.
 
         Raises:
             CacheConfigInvalidRelationDataError: When the data fails validation or
@@ -437,12 +548,33 @@ class CacheConfigRequirer(Object):
                 backend_hostname=backend_hostname,
                 cache_inactive=cache_inactive,
                 cache_max_size=cache_max_size,
+                s3_bucket=s3_bucket,
+                s3_region=s3_region,
+                s3_credentials_encrypted=s3_credentials_encrypted,
             )
             relation.save(app_data, self.charm.app, encoder=_encode)
         except (ValidationError, RelationDataTypeError) as exc:
             raise CacheConfigInvalidRelationDataError(
                 "Failed to publish cache-config requirer data."
             ) from exc
+
+    def get_s3_encryption_key(self) -> str | None:
+        """Read the key content-cache shared to encrypt S3 credentials.
+
+        Returns:
+            The Fernet key, or None if content-cache has not shared it yet or it cannot be read.
+        """
+        if not (relation := self.relation) or not relation.app:
+            return None
+        secret_id = relation.data[relation.app].get(S3_ENCRYPTION_SECRET_FIELD_NAME)
+        if not secret_id:
+            return None
+        try:
+            content = self.charm.model.get_secret(id=secret_id).get_content(refresh=True)
+        except (ops.SecretNotFoundError, ops.ModelError):
+            logger.exception("Unable to read the S3 encryption key shared by content-cache")
+            return None
+        return content.get(S3_ENCRYPTION_KEY_SECRET_FIELD)
 
     def get_provider_units_data(self) -> CacheConfigProviderUnitsData:
         """Fetch the cache backend URLs published by the provider units.

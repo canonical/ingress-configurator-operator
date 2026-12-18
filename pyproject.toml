@@ -14,7 +14,9 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
+  "cryptography==50.0.2",
   "lightkube>=0.15.0",
+  "object-storage-charmlib==1.0.0",
   "ops==3.10.1",
   "pydantic==2.14.4",
   "validators>=0.35.0",

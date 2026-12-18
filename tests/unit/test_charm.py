@@ -11,6 +11,8 @@ from unittest.mock import ANY, MagicMock
 
 import ops.testing
 import pytest
+from charms.content_cache.v0.cache_config import decrypt_s3_credentials, encrypt_s3_credentials
+from cryptography.fernet import Fernet
 from lightkube.models.meta_v1 import ObjectMeta
 from lightkube.resources.core_v1 import Service
 
@@ -1202,3 +1204,309 @@ def test_cache_config_https_origin_sends_backend_hostname(
     assert out.unit_status == ops.testing.ActiveStatus("Ready")
     cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
     assert cache_data["backend_hostname"] == "origin.example.com"
+
+
+S3_BACKEND_CONFIG = {
+    "backend-addresses": "10.0.0.1",
+    "backend-ports": "443",
+    "backend-protocol": "https",
+    "cache-backend-hostname": "radosgw.example.com",
+}
+
+
+def _s3_relations(
+    *,
+    s3_info: dict | None = None,
+    share_key: bool = True,
+    cache_local_app_data: dict | None = None,
+) -> tuple[list, list, str]:
+    """Build s3-credentials and cache-config relations with their secrets.
+
+    Args:
+        s3_info: Non-secret connection info published by s3-integrator.
+        share_key: Whether content-cache has shared its S3 encryption key.
+        cache_local_app_data: Data this charm already published on cache-config.
+
+    Returns:
+        The relations, the secrets and the shared Fernet key.
+    """
+    s3_secret = ops.testing.Secret(tracked_content={"access-key": "AKID", "secret-key": "s3cr3t"})
+    key = Fernet.generate_key().decode()
+    key_secret = ops.testing.Secret(tracked_content={"encryption-key": key})
+    requested = {"requested-secrets": json.dumps(["access-key", "secret-key"])}
+    s3_relation = ops.testing.Relation(
+        "s3-credentials",
+        remote_app_name="s3-integrator",
+        remote_app_data={
+            "version": "1",
+            "bucket": "example-cache-site",
+            "region": "default",
+            "endpoint": "https://radosgw.example.com",
+            "secret-extra": s3_secret.id,
+            **(s3_info or {}),
+        },
+        local_app_data=requested,
+        local_unit_data=requested,
+    )
+    cache_relation = ops.testing.Relation(
+        "cache-config",
+        remote_app_data={"s3_encryption_secret": key_secret.id} if share_key else {},
+        remote_units_data={0: {"cache-backend": "http://10.1.0.5:9000"}},
+        local_app_data=cache_local_app_data or {},
+    )
+    return [s3_relation, cache_relation], [s3_secret, key_secret], key
+
+
+def test_s3_credentials_are_sent_encrypted_to_content_cache(
+    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+):
+    """
+    arrange: s3-credentials with a bucket and keys, and content-cache sharing its key.
+    act: trigger a config-changed event.
+    assert: the bucket, region and credentials encrypted with the shared key are sent to
+        content-cache, the keys are not in plain text, and the unit is active.
+    """
+    relations, secrets, key = _s3_relations()
+    state = ops.testing.State(
+        config=S3_BACKEND_CONFIG,
+        relations=[ops.testing.Relation("haproxy-route"), *relations],
+        secrets=secrets,
+        leader=True,
+    )
+
+    out = context_machine.run(context_machine.on.config_changed(), state)
+
+    assert out.unit_status == ops.testing.ActiveStatus("Ready")
+    cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
+    assert cache_data["s3_bucket"] == "example-cache-site"
+    assert cache_data["s3_endpoint"] == "https://radosgw.example.com"
+    assert cache_data["s3_region"] == "default"
+    assert "s3cr3t" not in json.dumps(cache_data)
+    assert decrypt_s3_credentials(key, cache_data["s3_credentials_encrypted"]) == (
+        "example-cache-site",
+        "AKID",
+        "s3cr3t",
+    )
+
+
+def test_s3_encrypted_credentials_are_stable_across_reconciles(
+    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+):
+    """
+    arrange: encrypted credentials already published for the current bucket and keys.
+    act: trigger another config-changed event.
+    assert: the published value is kept, so content-cache does not reload for nothing.
+    """
+    relations, secrets, _ = _s3_relations()
+    state = ops.testing.State(
+        config=S3_BACKEND_CONFIG,
+        relations=[ops.testing.Relation("haproxy-route"), *relations],
+        secrets=secrets,
+        leader=True,
+    )
+    first = context_machine.run(context_machine.on.config_changed(), state)
+    first_data: dict = dict(first.get_relations("cache-config")[0].local_app_data)
+    published = first_data["s3_credentials_encrypted"]
+
+    second = context_machine.run(context_machine.on.config_changed(), first)
+
+    second_data: dict = dict(second.get_relations("cache-config")[0].local_app_data)
+    assert second_data["s3_credentials_encrypted"] == published
+
+
+def test_s3_credentials_are_re_encrypted_after_key_change(
+    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+):
+    """
+    arrange: credentials published encrypted with a key content-cache no longer shares.
+    act: trigger a config-changed event.
+    assert: the credentials are encrypted again with the current key.
+    """
+    old_key = Fernet.generate_key().decode()
+    stale = encrypt_s3_credentials(old_key, "example-cache-site", "AKID", "s3cr3t")
+    relations, secrets, key = _s3_relations(
+        cache_local_app_data={"s3_credentials_encrypted": stale}
+    )
+    state = ops.testing.State(
+        config=S3_BACKEND_CONFIG,
+        relations=[ops.testing.Relation("haproxy-route"), *relations],
+        secrets=secrets,
+        leader=True,
+    )
+
+    out = context_machine.run(context_machine.on.config_changed(), state)
+
+    cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
+    assert cache_data["s3_credentials_encrypted"] != stale
+    assert decrypt_s3_credentials(key, cache_data["s3_credentials_encrypted"]) == (
+        "example-cache-site",
+        "AKID",
+        "s3cr3t",
+    )
+
+
+@pytest.mark.parametrize(
+    "s3_remote_app_data, share_key",
+    [
+        pytest.param({"version": "1"}, True, id="s3-integrator sent nothing"),
+        pytest.param({"bucket": ""}, True, id="no bucket"),
+        pytest.param({"endpoint": ""}, True, id="no endpoint"),
+        pytest.param({}, False, id="content-cache key not shared yet"),
+    ],
+)
+def test_s3_not_ready_serves_without_s3(
+    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+    s3_remote_app_data: dict,
+    share_key: bool,
+):
+    """
+    arrange: s3-credentials related, but s3-integrator has not sent everything yet or
+        content-cache has not shared its key; S3 fields were published earlier.
+    act: trigger a config-changed event.
+    assert: nothing is blocked: the cache-config is published without S3 fields (the earlier
+        ones are erased), haproxy-route is published and the unit is ready.
+    """
+    relations, secrets, _ = _s3_relations(
+        share_key=share_key,
+        cache_local_app_data={"s3_bucket": "example-cache-site", "s3_credentials_encrypted": "x"},
+    )
+    s3_relation, cache_relation = relations
+    if s3_remote_app_data.get("version"):
+        s3_relation = ops.testing.Relation(
+            "s3-credentials", remote_app_name="s3-integrator", remote_app_data=s3_remote_app_data
+        )
+    elif s3_remote_app_data:
+        s3_relation = ops.testing.Relation(
+            "s3-credentials",
+            remote_app_name="s3-integrator",
+            remote_app_data={**s3_relation.remote_app_data, **s3_remote_app_data},
+            local_app_data=s3_relation.local_app_data,
+            local_unit_data=s3_relation.local_unit_data,
+        )
+    state = ops.testing.State(
+        config=S3_BACKEND_CONFIG,
+        relations=[ops.testing.Relation("haproxy-route"), s3_relation, cache_relation],
+        secrets=secrets,
+        leader=True,
+    )
+
+    out = context_machine.run(context_machine.on.config_changed(), state)
+
+    assert out.unit_status == ops.testing.ActiveStatus("Ready")
+    cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
+    assert cache_data["backends"]
+    assert not {key for key in cache_data if key.startswith("s3_")}
+    assert out.get_relations("haproxy-route")[0].local_app_data
+
+
+@pytest.mark.parametrize(
+    "s3_info, config, message",
+    [
+        pytest.param(
+            {"endpoint": "https://s3.example.com"},
+            {},
+            "s3 endpoint host 's3.example.com' does not match cache-backend-hostname "
+            "'radosgw.example.com'",
+            id="endpoint hostname mismatch",
+        ),
+        pytest.param(
+            {"endpoint": "http://radosgw.example.com"},
+            {},
+            "s3 endpoint scheme 'http' does not match backend-protocol 'https'",
+            id="endpoint scheme mismatch",
+        ),
+        pytest.param(
+            {"endpoint": "https://radosgw.example.com:8443"},
+            {},
+            "s3 endpoint port 8443 does not match backend-ports [443]",
+            id="endpoint port mismatch",
+        ),
+        pytest.param(
+            {"s3-uri-style": "host"},
+            {},
+            "s3-uri-style 'host' not supported, content-cache only supports 'path'",
+            id="virtual-host style",
+        ),
+        pytest.param(
+            {"endpoint": "http://radosgw.example.com"},
+            {"cache-backend-hostname": "", "backend-protocol": "http", "backend-ports": "80"},
+            "cache-backend-hostname config required with the s3-credentials relation "
+            "(it is part of the S3 request signature)",
+            id="no cache-backend-hostname",
+        ),
+    ],
+)
+def test_s3_blocked_on_unusable_configuration(
+    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+    s3_info: dict,
+    config: dict,
+    message: str,
+):
+    """
+    arrange: s3-credentials or backend configuration content-cache cannot use.
+    act: trigger a config-changed event.
+    assert: the unit is blocked with an explicit message.
+    """
+    relations, secrets, _ = _s3_relations(s3_info=s3_info)
+    state = ops.testing.State(
+        config={**S3_BACKEND_CONFIG, **config},
+        relations=[ops.testing.Relation("haproxy-route"), *relations],
+        secrets=secrets,
+        leader=True,
+    )
+
+    out = context_machine.run(context_machine.on.config_changed(), state)
+
+    assert out.unit_status == ops.testing.BlockedStatus(message)
+
+
+def test_s3_requires_cache_config(
+    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+):
+    """
+    arrange: s3-credentials related without cache-config.
+    act: trigger a config-changed event.
+    assert: the unit is blocked, as only content-cache uses the S3 credentials.
+    """
+    relations, secrets, _ = _s3_relations()
+    state = ops.testing.State(
+        config=S3_BACKEND_CONFIG,
+        relations=[ops.testing.Relation("haproxy-route"), relations[0]],
+        secrets=secrets,
+        leader=True,
+    )
+
+    out = context_machine.run(context_machine.on.config_changed(), state)
+
+    assert out.unit_status == ops.testing.BlockedStatus(
+        "s3-credentials relation requires the cache-config relation"
+    )
+
+
+def test_s3_fields_removed_without_s3_relation(
+    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+):
+    """
+    arrange: S3 fields published earlier on cache-config, and no s3-credentials relation.
+    act: trigger a config-changed event.
+    assert: the S3 fields are removed from the cache-config data.
+    """
+    cache_relation = ops.testing.Relation(
+        "cache-config",
+        remote_units_data={0: {"cache-backend": "http://10.1.0.5:9000"}},
+        local_app_data={
+            "s3_bucket": "example-cache-site",
+            "s3_region": "default",
+            "s3_credentials_encrypted": "token",
+        },
+    )
+    state = ops.testing.State(
+        config=S3_BACKEND_CONFIG,
+        relations=[ops.testing.Relation("haproxy-route"), cache_relation],
+        leader=True,
+    )
+
+    out = context_machine.run(context_machine.on.config_changed(), state)
+
+    cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
+    assert not {"s3_bucket", "s3_region", "s3_credentials_encrypted"} & set(cache_data)

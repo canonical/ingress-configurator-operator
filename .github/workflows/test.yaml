@@ -12,5 +12,3 @@ jobs:
     secrets: inherit
     with:
       with-uv: true
-      # Temporarily disable check-lib until we publish cache_config.py under content-cache.
-      require-check-lib: false

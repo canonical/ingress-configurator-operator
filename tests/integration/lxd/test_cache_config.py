@@ -27,6 +27,12 @@ Flow:
 3. ingress-configurator reads ``cache-backend`` and substitutes it into the
    haproxy-route configuration, so haproxy routes through content-cache.
 4. An HTTP request through haproxy is served by content-cache → backend.
+
+The tests are parametrized over two content-cache provider revisions: the legacy
+pre-shared-library revision (532) and the current post-library revision (554).
+Each revision gets its own model, so the same tests prove both wire formats work.
+Do not remove the legacy 532 parameter; add newer provider revisions as additional
+parameters instead.
 """
 
 from typing import Callable
@@ -37,10 +43,29 @@ from requests import Session
 
 from ..conftest import (
     CERTIFICATES_APP_NAME,
+    CONTENT_CACHE_REVISION,
     HTTPS_BACKEND_APP_NAME,
+    LEGACY_CONTENT_CACHE_REVISION,
     MOCK_HAPROXY_HOSTNAME,
     get_unit_addresses,
 )
+
+
+@pytest.fixture(
+    scope="module",
+    params=[LEGACY_CONTENT_CACHE_REVISION, CONTENT_CACHE_REVISION],
+    ids=["legacy", "post-library"],
+)
+def content_cache_revision(request: pytest.FixtureRequest) -> int:
+    """Run the cache-config tests against both provider implementations.
+
+    Args:
+        request: Pytest fixture request carrying the parametrized revision.
+
+    Returns:
+        The content-cache Charmhub revision to deploy.
+    """
+    return request.param
 
 
 @pytest.mark.abort_on_fail
@@ -116,7 +141,7 @@ def test_cache_config_backend_substitution(
 
     # content-cache reaching Active status proves it received the backends from
     # the cache-config relation, successfully started nginx, and published its
-    # own cache-backend URL back to ingress-configurator.  ingress-configurator
+    # own cache-backend URL back to ingress-configurator. ingress-configurator
     # becoming Active in turn proves it read that URL and updated the haproxy
     # route to point at content-cache rather than the original backend.
 

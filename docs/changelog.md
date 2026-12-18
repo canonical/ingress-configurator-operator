@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Each revision is versioned by the date of the revision.
 
+## 2026-12-16
+
+- Replaced the repository-local copy of the `cache-config` interface module with the
+  shared `content-cache-config` package from content-cache-operator, installed as a
+  commit-pinned git dependency.
+- Cache configuration validation now comes from the shared library, including
+  stricter nginx status-code, time, size and backend-hostname checks.
+
 ## 2026-11-17
 
 - Allow config-driven (integrator) `haproxy-route` on Kubernetes. The charm no longer blocks with

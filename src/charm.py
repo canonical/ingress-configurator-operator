@@ -13,9 +13,9 @@ import typing
 from functools import cached_property
 
 import ops
-from charms.content_cache.v0.cache_config import (
+from cache_config.v0.cache_config import (
     CACHE_CONFIG_RELATION_NAME,
-    CacheConfigInvalidRelationDataError,
+    CacheConfigRelationDataError,
     CacheConfigRequirer,
     InvalidCacheBackendsDataError,
 )
@@ -306,7 +306,7 @@ class IngressConfiguratorCharm(ops.CharmBase):
         if self._cache_config.relation is not None:
             # We block on failed validation of the provider cache-config relation data
             try:
-                cache_config_provider_units_data = self._cache_config.get_provider_units_data()
+                cache_config_provider_units_data = self._cache_config.fetch_provider_units_data()
             except InvalidCacheBackendsDataError:
                 logger.exception("Invalid cache backends data from content-cache.")
                 self.unit.status = ops.BlockedStatus(
@@ -642,7 +642,7 @@ class IngressConfiguratorCharm(ops.CharmBase):
                 backend_hostname=backend_hostname,
                 **cache_config_state.__dict__,
             )
-        except CacheConfigInvalidRelationDataError as exc:
+        except CacheConfigRelationDataError as exc:
             logger.exception("Invalid cache-config relation data: %s", exc)
             self.unit.status = ops.BlockedStatus("Invalid cache-config configuration")
             return False

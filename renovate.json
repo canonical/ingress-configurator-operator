@@ -88,6 +88,14 @@
         "canonical/charm-ci",
         "*charm-ci*"
       ]
+    },
+    {
+      "groupName": "content-cache-config",
+      "description": "Track the commit-pinned content-cache-config git dependency. Renovate's uv manager updates the `rev` in pyproject.toml to content-cache-operator's default branch and refreshes uv.lock. Do not automerge: a bump can change the library API or validation behaviour and needs review.",
+      "matchDepNames": [
+        "content-cache-config"
+      ],
+      "automerge": false
     }
   ],
   "schedule": [

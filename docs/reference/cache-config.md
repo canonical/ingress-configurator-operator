@@ -28,7 +28,7 @@ The Ingress Configurator charm writes the following fields to its **application 
 | `healthcheck_ssl_verify` | JSON boolean | Yes | Whether nginx should verify the backend TLS certificate during healthchecks. |
 | `proxy_cache_valid` | JSON array of strings | Yes | Cache validity rules in nginx format (e.g. `["200 1h"]`). An empty array emits no `proxy_cache_valid` directives, so caching defers to the `Cache-Control` and `Expires` headers of the backend. |
 | `s3_bucket` | string | No | Private S3 bucket content-cache serves objects from, signing its backend requests. Set from the `s3-credentials` relation. |
-| `s3_endpoint` | string | With `s3_bucket` | The S3 endpoint URL, from the `s3-credentials` relation. Its scheme, host and port must match the backends' scheme, `backend_hostname` and one of the backends' ports; content-cache rejects the relation data otherwise. |
+| `s3_endpoint` | string | With `s3_bucket` | The S3 endpoint URL, from the `s3-credentials` relation. Its host must be `backend_hostname`, and every backend must use its scheme and port; content-cache rejects the relation data otherwise. |
 | `s3_region` | string | No | Region used in the S3 signature. Set from the `s3-credentials` relation; content-cache uses its default when absent. |
 | `s3_credentials_encrypted` | string | No | The bucket's access key and secret key, encrypted with the key content-cache shares in `s3_encryption_secret` (see below). |
 
@@ -68,7 +68,7 @@ The unit is blocked when:
 
 - the `s3-credentials` relation exists without the `cache-config` relation,
 - `cache-backend-hostname` is not set,
-- the S3 relation does not provide an `endpoint`, or it does not match `backend-protocol`,
-  `cache-backend-hostname` and one of the `backend-ports`,
+- the S3 relation does not provide an `endpoint`, or it does not match `backend-protocol` and
+  `cache-backend-hostname`, or `backend-ports` is not just its port,
 - the S3 relation sets a `path`, an `s3-uri-style` other than `path`, or an `s3-api-version`
   other than `4`, which Content Cache does not support.

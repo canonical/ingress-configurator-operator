@@ -105,7 +105,7 @@ def test_from_connection_info_without_endpoint():
         pytest.param(
             "https://RadosGW.example.com:8443/",
             "https",
-            (8443, 443),
+            (8443,),
             "radosgw.example.com",
             id="explicit port, case",
         ),
@@ -146,6 +146,14 @@ def test_from_connection_info_endpoint_matching_backend(endpoint, protocol, port
             "radosgw.example.com",
             "backend-ports",
             id="port",
+        ),
+        pytest.param(
+            "https://radosgw.example.com",
+            "https",
+            (443, 8443),
+            "radosgw.example.com",
+            r"backend-ports \[443, 8443\]",
+            id="other backend port",
         ),
         pytest.param(
             "https://radosgw.example.com",

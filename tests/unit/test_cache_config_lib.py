@@ -129,7 +129,7 @@ def test_app_data_with_s3_fields():
         pytest.param({"s3_bucket": "assets"}, "s3_endpoint is required", id="no endpoint"),
         pytest.param(
             {"s3_bucket": "assets", "s3_endpoint": "http://radosgw.example.com"},
-            "does not match the backends' scheme",
+            r"backend 'https://10.0.0.1:443' does not match s3_endpoint .* scheme \(http\)",
             id="endpoint scheme",
         ),
         pytest.param(
@@ -139,7 +139,7 @@ def test_app_data_with_s3_fields():
         ),
         pytest.param(
             {"s3_bucket": "assets", "s3_endpoint": "https://radosgw.example.com:8443"},
-            "does not match any of the backends' ports",
+            r"backend 'https://10.0.0.1:443' does not match s3_endpoint .* port \(8443\)",
             id="endpoint port",
         ),
         pytest.param(

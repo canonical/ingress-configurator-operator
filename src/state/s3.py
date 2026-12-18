@@ -53,8 +53,8 @@ class S3State:
         """Build the S3 state from the s3-credentials relation data.
 
         The s3 endpoint is required and must be the backend content-cache connects to: its
-        scheme, hostname and port must match backend-protocol, cache-backend-hostname and one
-        of the backend-ports. The cache-config library enforces the same rule; checking it here
+        scheme and hostname must match backend-protocol and cache-backend-hostname, and every
+        backend-port must be its port. The cache-config library enforces the same rule; checking it here
         gives a status naming this charm's configuration options.
 
         Args:
@@ -133,7 +133,7 @@ def _check_endpoint(
         port = parsed.port or _DEFAULT_PORTS.get(parsed.scheme)
     except ValueError as exc:
         raise InvalidS3StateError(f"s3 endpoint {endpoint!r} has an invalid port") from exc
-    if port not in backend_ports:
+    if set(backend_ports) != {port}:
         raise InvalidS3StateError(
             f"s3 endpoint port {port} does not match backend-ports {list(backend_ports)}"
         )

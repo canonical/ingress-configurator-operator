@@ -14,9 +14,9 @@ content-cache's offer from another model, and Juju does not let the consuming si
 cross-model relation share a secret with the offering side. So content-cache shares a
 per-relation Fernet key through a Juju secret (``s3_encryption_secret``), and the requirer
 sends the credentials encrypted with it (``s3_credentials_encrypted``). The requirer also
-sends the S3 endpoint (``s3_endpoint``): content-cache signs requests for the backends, so the
-endpoint's scheme, host and port must match the backends' scheme, ``backend_hostname`` and one
-of the backends' ports.
+sends the S3 endpoint (``s3_endpoint``): content-cache signs requests for the backends, so they
+must all be servers of the endpoint: its host must be ``backend_hostname``, and every backend
+must use its scheme and port.
 """
 
 import dataclasses
@@ -430,9 +430,9 @@ class CacheConfigRequirerAppData:
         cache_max_size: Maximum total disk space used by the cache. Empty means no limit.
         s3_bucket: Private S3 bucket content-cache signs its backend requests for. Requires
             backend_hostname, which is part of the signature, and s3_endpoint.
-        s3_endpoint: The S3 endpoint URL. Requests are signed for the backends, so its
-            scheme, host and port must match theirs: the backends' scheme, backend_hostname
-            and one of the backends' ports. Requires s3_bucket.
+        s3_endpoint: The S3 endpoint URL. Requests are signed for the backends, so its host
+            must be backend_hostname, and every backend must use its scheme and port.
+            Requires s3_bucket.
         s3_region: Region used in the S3 signature. Empty means content-cache's default.
         s3_credentials_encrypted: The bucket's credentials, encrypted with
             encrypt_s3_credentials. Requires s3_bucket.
@@ -470,45 +470,46 @@ class CacheConfigRequirerAppData:
             raise ValueError(f"All backends must share the same scheme, found: {sorted(schemes)}")
         if schemes == {"https"} and not self.backend_hostname:
             raise ValueError("backend_hostname is required for https backends")
-        if not self.s3_bucket:
-            if self.s3_credentials_encrypted or self.s3_endpoint:
-                raise ValueError("s3_credentials_encrypted and s3_endpoint require s3_bucket")
-            return self
-        if not self.backend_hostname:
+        if (self.s3_credentials_encrypted or self.s3_endpoint) and not self.s3_bucket:
+            raise ValueError("s3_credentials_encrypted and s3_endpoint require s3_bucket")
+        if not self.backend_hostname and self.s3_bucket:
             raise ValueError("backend_hostname is required when s3_bucket is set")
-        if not self.s3_endpoint:
+        if not self.s3_endpoint and self.s3_bucket:
             raise ValueError("s3_endpoint is required when s3_bucket is set")
-        self._check_s3_endpoint_matches_backends(self.s3_endpoint, self.backend_hostname)
+        if self.s3_endpoint and self.backend_hostname:
+            self._check_s3_endpoint_matches_backends(self.s3_endpoint, self.backend_hostname)
         return self
 
     def _check_s3_endpoint_matches_backends(self, endpoint: str, backend_hostname: str) -> None:
-        """Check the S3 endpoint is the backend the provider signs its requests for.
+        """Check every backend is a server of the S3 endpoint the provider signs requests for.
+
+        The backends are the addresses of the S3 servers (for example several RadosGW
+        instances), and ``backend_hostname`` is the host they all serve, which is signed. So
+        the endpoint's host must be ``backend_hostname``, and every backend must use the
+        endpoint's scheme and port.
 
         Args:
             endpoint: The validated S3 endpoint.
             backend_hostname: The backend hostname.
 
         Raises:
-            ValueError: When the endpoint's scheme, host or port do not match the backends'
-                scheme, backend_hostname or one of the backends' ports.
+            ValueError: When the endpoint's host is not backend_hostname, or a backend uses
+                another scheme or port than the endpoint.
         """
         url = urllib.parse.urlsplit(endpoint)
-        backends = [urllib.parse.urlsplit(backend) for backend in self.backends]
-        scheme = backends[0].scheme
-        if url.scheme != scheme:
-            raise ValueError(
-                f"s3_endpoint scheme {url.scheme!r} does not match the backends' scheme {scheme!r}"
-            )
         if (url.hostname or "").lower() != backend_hostname.lower():
             raise ValueError(
                 f"s3_endpoint host {url.hostname!r} does not match backend_hostname "
                 f"{backend_hostname!r}"
             )
-        ports = sorted({_url_port(backend) for backend in backends})
-        if (port := _url_port(url)) not in ports:
-            raise ValueError(
-                f"s3_endpoint port {port} does not match any of the backends' ports {ports}"
-            )
+        port = _url_port(url)
+        for backend in self.backends:
+            backend_url = urllib.parse.urlsplit(backend)
+            if backend_url.scheme != url.scheme or _url_port(backend_url) != port:
+                raise ValueError(
+                    f"backend {backend!r} does not match s3_endpoint {endpoint!r}: every "
+                    f"backend must use the endpoint's scheme ({url.scheme}) and port ({port})"
+                )
 
 
 @dataclass(frozen=True)
@@ -635,9 +636,8 @@ class CacheConfigRequirer(Object):
             cache_inactive: Time after which an unaccessed cached item is evicted.
             cache_max_size: Maximum total disk space used by the cache.
             s3_bucket: Private S3 bucket content-cache signs its backend requests for.
-            s3_endpoint: The S3 endpoint URL, required with s3_bucket. Its scheme, host and
-                port must match the backends' scheme, backend_hostname and one of the
-                backends' ports.
+            s3_endpoint: The S3 endpoint URL, required with s3_bucket. Its host must be
+                backend_hostname, and every backend must use its scheme and port.
             s3_region: Region used in the S3 signature.
             s3_credentials_encrypted: The bucket's credentials, encrypted with
                 encrypt_s3_credentials.

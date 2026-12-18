@@ -8,6 +8,7 @@ import json
 import pytest
 from charms.content_cache.v0.cache_config import (
     CacheConfigRequirerAppData,
+    CacheConfigS3CredentialsError,
     decrypt_s3_credentials,
     encrypt_s3_credentials,
 )
@@ -24,6 +25,7 @@ REQUIRED_FIELDS = {
     "proxy_cache_valid": [],
     "backend_hostname": "radosgw.example.com",
 }
+S3_ENDPOINT = "https://radosgw.example.com"
 
 
 def test_encrypt_then_decrypt_returns_credentials():
@@ -56,13 +58,35 @@ def test_encrypt_then_decrypt_returns_credentials():
         ),
     ],
 )
-def test_decrypt_invalid_payload_returns_none(payload: str):
+def test_decrypt_invalid_payload_raises(payload: str):
     """
     arrange: a payload that cannot be decrypted with the key.
     act: decrypt it.
-    assert: None is returned.
+    assert: CacheConfigS3CredentialsError is raised.
     """
-    assert decrypt_s3_credentials(Fernet.generate_key().decode(), payload) is None
+    with pytest.raises(CacheConfigS3CredentialsError, match="not encrypted with this key"):
+        decrypt_s3_credentials(Fernet.generate_key().decode(), payload)
+
+
+@pytest.mark.parametrize(
+    "plaintext, message",
+    [
+        pytest.param(b"not json", "not valid JSON", id="not json"),
+        pytest.param(b"[]", "not a JSON object", id="not an object"),
+        pytest.param(b'{"bucket": "assets", "access-key": "AKID"}', "secret-key", id="missing"),
+    ],
+)
+def test_decrypt_malformed_payload_raises(plaintext: bytes, message: str):
+    """
+    arrange: a payload encrypted with the key, whose content is malformed.
+    act: decrypt it.
+    assert: CacheConfigS3CredentialsError explains why.
+    """
+    key = Fernet.generate_key().decode()
+    payload = Fernet(key.encode()).encrypt(plaintext).decode()
+
+    with pytest.raises(CacheConfigS3CredentialsError, match=message):
+        decrypt_s3_credentials(key, payload)
 
 
 def test_app_data_with_s3_fields():
@@ -74,11 +98,13 @@ def test_app_data_with_s3_fields():
     data = CacheConfigRequirerAppData(
         **REQUIRED_FIELDS,
         s3_bucket="example-cache-site",
+        s3_endpoint=S3_ENDPOINT,
         s3_region="default",
         s3_credentials_encrypted="token",
     )
 
     assert data.s3_bucket == "example-cache-site"
+    assert data.s3_endpoint == S3_ENDPOINT
     assert data.s3_region == "default"
 
 
@@ -87,15 +113,39 @@ def test_app_data_with_s3_fields():
     [
         pytest.param({"s3_bucket": "Bad_Bucket"}, "Bucket name", id="invalid bucket"),
         pytest.param(
-            {"s3_bucket": "assets", "s3_region": "us east"}, "Region", id="invalid region"
+            {"s3_bucket": "assets", "s3_endpoint": S3_ENDPOINT, "s3_region": "us east"},
+            "Region",
+            id="invalid region",
         ),
         pytest.param(
-            {"s3_bucket": "assets", "backend_hostname": None},
+            {"s3_bucket": "assets", "s3_endpoint": S3_ENDPOINT, "backend_hostname": None},
             "backend_hostname is required",
             id="no hostname",
         ),
         pytest.param(
-            {"s3_credentials_encrypted": "token"}, "requires s3_bucket", id="credentials only"
+            {"s3_credentials_encrypted": "token"}, "require s3_bucket", id="credentials only"
+        ),
+        pytest.param({"s3_endpoint": S3_ENDPOINT}, "require s3_bucket", id="endpoint only"),
+        pytest.param({"s3_bucket": "assets"}, "s3_endpoint is required", id="no endpoint"),
+        pytest.param(
+            {"s3_bucket": "assets", "s3_endpoint": "http://radosgw.example.com"},
+            "does not match the backends' scheme",
+            id="endpoint scheme",
+        ),
+        pytest.param(
+            {"s3_bucket": "assets", "s3_endpoint": "https://other.example.com"},
+            "does not match backend_hostname",
+            id="endpoint host",
+        ),
+        pytest.param(
+            {"s3_bucket": "assets", "s3_endpoint": "https://radosgw.example.com:8443"},
+            "does not match any of the backends' ports",
+            id="endpoint port",
+        ),
+        pytest.param(
+            {"s3_bucket": "assets", "s3_endpoint": "https://radosgw.example.com/assets"},
+            "host and an optional port only",
+            id="endpoint path",
         ),
     ],
 )

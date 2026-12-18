@@ -24,19 +24,23 @@ class S3State:
 
     Attributes:
         bucket: The bucket content-cache serves objects from.
+        endpoint: The S3 endpoint, matching the backend content-cache connects to.
         region: The region used in the signature, or None for content-cache's default.
         access_key: The S3 access key.
         secret_key: The S3 secret key.
     """
 
     bucket: str
+    endpoint: str
     region: str | None
     access_key: str
     secret_key: str
 
     def __repr__(self) -> str:
         """Represent the state without the secret key."""
-        return f"S3State(bucket={self.bucket!r}, region={self.region!r})"
+        return (
+            f"S3State(bucket={self.bucket!r}, endpoint={self.endpoint!r}, region={self.region!r})"
+        )
 
     @classmethod
     def from_connection_info(
@@ -48,9 +52,10 @@ class S3State:
     ) -> Self | None:
         """Build the S3 state from the s3-credentials relation data.
 
-        The s3 endpoint, when set, must be the backend content-cache connects to: its scheme,
-        hostname and port must match backend-protocol, cache-backend-hostname and one of the
-        backend-ports.
+        The s3 endpoint is required and must be the backend content-cache connects to: its
+        scheme, hostname and port must match backend-protocol, cache-backend-hostname and one
+        of the backend-ports. The cache-config library enforces the same rule; checking it here
+        gives a status naming this charm's configuration options.
 
         Args:
             info: The connection information from the s3-credentials relation.
@@ -83,10 +88,12 @@ class S3State:
             raise InvalidS3StateError(
                 f"s3 path {path!r} not supported, content-cache serves the whole bucket"
             )
-        if endpoint := info.get("endpoint"):
-            _check_endpoint(endpoint, backend_protocol, backend_ports, backend_hostname)
+        if not (endpoint := info.get("endpoint")):
+            raise InvalidS3StateError("s3-credentials must provide an endpoint")
+        _check_endpoint(endpoint, backend_protocol, backend_ports, backend_hostname)
         return cls(
             bucket=bucket,
+            endpoint=endpoint,
             region=info.get("region") or None,
             access_key=access_key,
             secret_key=secret_key,

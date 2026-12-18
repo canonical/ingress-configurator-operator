@@ -33,6 +33,7 @@ def test_from_connection_info():
 
     assert s3_state == S3State(
         bucket="example-cache-site",
+        endpoint="https://radosgw.example.com",
         region="default",
         access_key="AKID",
         secret_key="secret",  # nosec: B106 - test value
@@ -54,16 +55,34 @@ def test_from_connection_info_without_credentials_returns_none(missing: str):
 
 def test_from_connection_info_without_optional_fields():
     """
-    arrange: connection info with only the bucket and keys.
+    arrange: connection info with only the bucket, endpoint and keys.
     act: build the S3 state.
-    assert: the region is left to content-cache's default and no endpoint check is done.
+    assert: the region is left to content-cache's default.
     """
-    info = {"bucket": "assets", "access-key": "AKID", "secret-key": "secret"}
+    info = {
+        "bucket": "assets",
+        "endpoint": "http://radosgw.example.com",
+        "access-key": "AKID",
+        "secret-key": "secret",
+    }
 
-    s3_state = _build(info, protocol="http", ports=(80,), hostname="other.example.com")
+    s3_state = _build(info, protocol="http", ports=(80,))
 
     assert s3_state is not None
     assert s3_state.region is None
+
+
+def test_from_connection_info_without_endpoint():
+    """
+    arrange: connection info without an endpoint.
+    act: build the S3 state.
+    assert: InvalidS3StateError is raised, since the endpoint cannot be checked against the
+        backend configuration.
+    """
+    info = {key: value for key, value in INFO.items() if key != "endpoint"}
+
+    with pytest.raises(InvalidS3StateError, match="must provide an endpoint"):
+        _build(info)
 
 
 @pytest.mark.parametrize(

@@ -11,7 +11,7 @@ from unittest.mock import ANY, MagicMock
 
 import ops.testing
 import pytest
-from charms.content_cache.v0.cache_config import decrypt_s3_credentials
+from charms.content_cache.v0.cache_config import decrypt_s3_credentials, encrypt_s3_credentials
 from cryptography.fernet import Fernet
 from lightkube.models.meta_v1 import ObjectMeta
 from lightkube.resources.core_v1 import Service
@@ -1279,6 +1279,7 @@ def test_s3_credentials_are_sent_encrypted_to_content_cache(
     assert out.unit_status == ops.testing.ActiveStatus("Ready")
     cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
     assert cache_data["s3_bucket"] == "example-cache-site"
+    assert cache_data["s3_endpoint"] == "https://radosgw.example.com"
     assert cache_data["s3_region"] == "default"
     assert "s3cr3t" not in json.dumps(cache_data)
     assert decrypt_s3_credentials(key, cache_data["s3_credentials_encrypted"]) == (
@@ -1311,6 +1312,37 @@ def test_s3_encrypted_credentials_are_stable_across_reconciles(
 
     second_data: dict = dict(second.get_relations("cache-config")[0].local_app_data)
     assert second_data["s3_credentials_encrypted"] == published
+
+
+def test_s3_credentials_are_re_encrypted_after_key_change(
+    context_machine: ops.testing.Context["IngressConfiguratorCharm"],
+):
+    """
+    arrange: credentials published encrypted with a key content-cache no longer shares.
+    act: trigger a config-changed event.
+    assert: the credentials are encrypted again with the current key.
+    """
+    old_key = Fernet.generate_key().decode()
+    stale = encrypt_s3_credentials(old_key, "example-cache-site", "AKID", "s3cr3t")
+    relations, secrets, key = _s3_relations(
+        cache_local_app_data={"s3_credentials_encrypted": stale}
+    )
+    state = ops.testing.State(
+        config=S3_BACKEND_CONFIG,
+        relations=[ops.testing.Relation("haproxy-route"), *relations],
+        secrets=secrets,
+        leader=True,
+    )
+
+    out = context_machine.run(context_machine.on.config_changed(), state)
+
+    cache_data: dict = dict(out.get_relations("cache-config")[0].local_app_data)
+    assert cache_data["s3_credentials_encrypted"] != stale
+    assert decrypt_s3_credentials(key, cache_data["s3_credentials_encrypted"]) == (
+        "example-cache-site",
+        "AKID",
+        "s3cr3t",
+    )
 
 
 def test_s3_waits_for_content_cache_encryption_key(
@@ -1374,6 +1406,24 @@ def test_s3_waits_for_credentials(
             "s3 endpoint host 's3.example.com' does not match cache-backend-hostname "
             "'radosgw.example.com'",
             id="endpoint hostname mismatch",
+        ),
+        pytest.param(
+            {"endpoint": "http://radosgw.example.com"},
+            {},
+            "s3 endpoint scheme 'http' does not match backend-protocol 'https'",
+            id="endpoint scheme mismatch",
+        ),
+        pytest.param(
+            {"endpoint": "https://radosgw.example.com:8443"},
+            {},
+            "s3 endpoint port 8443 does not match backend-ports [443]",
+            id="endpoint port mismatch",
+        ),
+        pytest.param(
+            {"endpoint": ""},
+            {},
+            "s3-credentials must provide an endpoint",
+            id="no endpoint",
         ),
         pytest.param(
             {"s3-uri-style": "host"},

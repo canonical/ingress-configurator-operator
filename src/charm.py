@@ -17,6 +17,7 @@ from charms.content_cache.v0.cache_config import (
     CACHE_CONFIG_RELATION_NAME,
     CacheConfigInvalidRelationDataError,
     CacheConfigRequirer,
+    CacheConfigS3CredentialsError,
     InvalidCacheBackendsDataError,
     decrypt_s3_credentials,
     encrypt_s3_credentials,
@@ -715,6 +716,7 @@ class IngressConfiguratorCharm(ops.CharmBase):
 
         fields: dict[str, str | None] = {
             "s3_bucket": s3_state.bucket,
+            "s3_endpoint": s3_state.endpoint,
             "s3_region": s3_state.region,
         }
         if key := self._cache_config.get_s3_encryption_key():
@@ -738,8 +740,12 @@ class IngressConfiguratorCharm(ops.CharmBase):
         if relation is not None and self.unit.is_leader():
             published = relation.data[self.app].get(S3_CREDENTIALS_ENCRYPTED_FIELD)
             current = (s3_state.bucket, s3_state.access_key, s3_state.secret_key)
-            if published and decrypt_s3_credentials(key, published) == current:
-                return published
+            try:
+                if published and decrypt_s3_credentials(key, published) == current:
+                    return published
+            except CacheConfigS3CredentialsError:
+                # Expected when content-cache replaced the key: encrypt with the new one.
+                logger.debug("Published S3 credentials no longer decrypt, re-encrypting")
         return encrypt_s3_credentials(
             key, s3_state.bucket, s3_state.access_key, s3_state.secret_key
         )

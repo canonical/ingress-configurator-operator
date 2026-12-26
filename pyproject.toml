@@ -67,7 +67,7 @@ package = false
 [tool.uv.sources]
 # Shared cache-config interface library. It is not published to PyPI, so pin a commit
 # from content-cache-operator; Renovate updates the rev from the default branch.
-content-cache-config = { git = "https://github.com/canonical/content-cache-operator.git", rev = "de3cdfc854cebff2681c04b099d6b64f3736de24", subdirectory = "libs/cache-config" }
+content-cache-config = { git = "https://github.com/canonical/content-cache-operator.git", rev = "11f8f05d4c16eda0bfa074ce811bb22e7899f870", subdirectory = "libs/cache-config" }
 # opcli is published only from the charm-ci git repository, not PyPI.
 opcli = { git = "https://github.com/canonical/charm-ci.git", tag = "v1.0.2" }
 

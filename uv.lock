@@ -230,7 +230,7 @@ wheels = [
 [[package]]
 name = "content-cache-config"
 version = "0.1.0"
-source = { git = "https://github.com/canonical/content-cache-operator.git?subdirectory=libs%2Fcache-config&rev=de3cdfc854cebff2681c04b099d6b64f3736de24#de3cdfc854cebff2681c04b099d6b64f3736de24" }
+source = { git = "https://github.com/canonical/content-cache-operator.git?subdirectory=libs%2Fcache-config&rev=11f8f05d4c16eda0bfa074ce811bb22e7899f870#11f8f05d4c16eda0bfa074ce811bb22e7899f870" }
 dependencies = [
     { name = "ops" },
     { name = "pydantic" },
@@ -471,7 +471,7 @@ unit = [
 
 [package.metadata]
 requires-dist = [
-    { name = "content-cache-config", git = "https://github.com/canonical/content-cache-operator.git?subdirectory=libs%2Fcache-config&rev=de3cdfc854cebff2681c04b099d6b64f3736de24" },
+    { name = "content-cache-config", git = "https://github.com/canonical/content-cache-operator.git?subdirectory=libs%2Fcache-config&rev=11f8f05d4c16eda0bfa074ce811bb22e7899f870" },
     { name = "lightkube", specifier = ">=0.15.0" },
     { name = "ops", specifier = "==3.11.0" },
     { name = "pydantic", specifier = "==2.14.4" },
